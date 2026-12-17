@@ -1,0 +1,1334 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>HabuMap (仮) - AI目撃マッププロトタイプ</title>
+
+  <!-- Google Fonts: Inter & Noto Sans JP -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['"Inter"', '"Noto Sans JP"', 'sans-serif'],
+          }
+        }
+      }
+    };
+  </script>
+
+  <!-- Leaflet CSS & JS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+
+  <!-- TensorFlow.js & Teachable Machine Image -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
+
+  <style>
+    html, body {
+      height: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background-color: #f1f5f9;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    /* 地図は常に最背面 (z-index: 1) に固定し、UIボタンのクリックを絶対に妨害しない */
+    #map {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+    }
+
+    /* カスタムピン＆パルスアニメーション */
+    .habu-pin-wrapper {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 38px;
+      height: 38px;
+    }
+
+    .habu-pin {
+      width: 38px;
+      height: 38px;
+      border-radius: 50% 50% 50% 0;
+      transform: rotate(-45deg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
+      border: 2.5px solid #ffffff;
+      position: relative;
+      z-index: 2;
+      transition: transform 0.2s ease;
+    }
+
+    .habu-pin:hover {
+      transform: rotate(-45deg) scale(1.08);
+    }
+
+    .habu-pin-icon {
+      transform: rotate(45deg);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #ffffff;
+    }
+
+    .habu-pin-fresh {
+      background: linear-gradient(135deg, #ef4444, #b91c1c);
+    }
+
+    .habu-pin-recent {
+      background: linear-gradient(135deg, #f97316, #c2410c);
+    }
+
+    .habu-pin-old {
+      background: linear-gradient(135deg, #64748b, #475569);
+      opacity: 0.82;
+    }
+
+    /* 24時間以内の高警戒パルス */
+    .habu-pulse {
+      position: absolute;
+      width: 48px;
+      height: 48px;
+      border-radius: 50%;
+      background-color: rgba(239, 68, 68, 0.45);
+      animation: habuPulseAnim 2s infinite cubic-bezier(0.215, 0.61, 0.355, 1);
+      z-index: 1;
+      top: -5px;
+      left: -5px;
+      pointer-events: none;
+    }
+
+    @keyframes habuPulseAnim {
+      0% { transform: scale(0.7); opacity: 0.9; }
+      70% { transform: scale(1.7); opacity: 0; }
+      100% { transform: scale(1.7); opacity: 0; }
+    }
+
+    /* Leafletポップアップのカスタマイズ */
+    .leaflet-popup-content-wrapper {
+      border-radius: 16px !important;
+      padding: 0 !important;
+      overflow: hidden;
+      box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.25) !important;
+    }
+
+    .leaflet-popup-content {
+      margin: 0 !important;
+      width: 264px !important;
+    }
+
+    .leaflet-popup-close-button {
+      color: #ffffff !important;
+      background: rgba(15, 23, 42, 0.5) !important;
+      border-radius: 50%;
+      width: 26px !important;
+      height: 26px !important;
+      line-height: 24px !important;
+      top: 8px !important;
+      right: 8px !important;
+      font-size: 16px !important;
+      font-weight: bold !important;
+      z-index: 10;
+    }
+
+    /* スクロールバー非表示 */
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="font-sans text-slate-800 antialiased select-none">
+
+  <!-- フルスクリーン地図コンテナ -->
+  <div id="map"></div>
+
+  <!-- 上部フローティングヘッダー＆フィルター (z-index: 1000) -->
+  <header class="fixed top-3 left-3 right-3 z-[1000] pointer-events-none flex flex-col gap-2 max-w-xl mx-auto">
+    <!-- メインヘッダーカード -->
+    <div class="pointer-events-auto bg-white/95 backdrop-blur-md shadow-lg border border-slate-200/80 rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-red-500 to-orange-600 flex items-center justify-center text-white shadow-sm shrink-0">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+            <line x1="12" y1="9" x2="12" y2="13"></line>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5">
+            <h1 class="font-bold text-base text-slate-900 truncate">HabuMap <span class="text-xs font-medium text-slate-500">(仮)</span></h1>
+            <span id="pinCountBadge" class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold bg-red-100 text-red-700">0件</span>
+          </div>
+          <p id="modelStatusLabel" class="text-[11px] text-slate-500 truncate">デモ推論モード（設定からモデル変更可）</p>
+        </div>
+      </div>
+
+      <!-- 設定ボタン -->
+      <button id="openSettingsBtn" type="button" aria-label="設定を開く" class="p-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-700 transition shrink-0 cursor-pointer">
+        <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
+    </div>
+
+    <!-- 経過時間フィルターチップ -->
+    <div class="pointer-events-auto flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+      <button type="button" data-filter="all" class="filter-chip px-3.5 py-1.5 rounded-full text-xs font-semibold shadow-sm border transition bg-slate-900 text-white border-slate-900 shrink-0 cursor-pointer">
+        すべて
+      </button>
+      <button type="button" data-filter="24h" class="filter-chip px-3.5 py-1.5 rounded-full text-xs font-semibold shadow-sm border transition bg-white/95 text-slate-700 border-slate-200 hover:bg-white shrink-0 flex items-center gap-1.5 cursor-pointer">
+        <span class="w-2 h-2 rounded-full bg-red-500"></span>24時間以内
+      </button>
+      <button type="button" data-filter="3d" class="filter-chip px-3.5 py-1.5 rounded-full text-xs font-semibold shadow-sm border transition bg-white/95 text-slate-700 border-slate-200 hover:bg-white shrink-0 flex items-center gap-1.5 cursor-pointer">
+        <span class="w-2 h-2 rounded-full bg-orange-500"></span>3日以内
+      </button>
+    </div>
+
+    <!-- 地図タップ位置指定モードの案内バナー -->
+    <div id="mapPickBanner" class="hidden pointer-events-auto bg-indigo-600 text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-lg flex items-center justify-between gap-2">
+      <span class="flex items-center gap-2">
+        <svg class="w-4 h-4 shrink-0 animate-bounce" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+          <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+          <circle cx="12" cy="10" r="3"></circle>
+        </svg>
+        地図上の登録したい場所をタップしてください
+      </span>
+      <button id="cancelMapPickBtn" type="button" class="px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 font-bold shrink-0 cursor-pointer">戻る</button>
+    </div>
+  </header>
+
+  <!-- 左下：鮮度凡例 (z-index: 1000) -->
+  <div class="fixed bottom-5 left-3 z-[1000] bg-white/95 backdrop-blur-md border border-slate-200/80 shadow-md rounded-xl px-3 py-2 text-[11px] text-slate-600 flex flex-col gap-1 pointer-events-none">
+    <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-red-500 inline-block"></span>24時間以内（高警戒）</div>
+    <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-orange-500 inline-block"></span>3日以内（中警戒）</div>
+    <div class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-slate-500 opacity-80 inline-block"></span>それ以前（過去）</div>
+  </div>
+
+  <!-- 右下：フローティングアクションボタン群 (z-index: 1000) -->
+  <div class="fixed bottom-5 right-3.5 z-[1000] pointer-events-none flex flex-col items-end gap-3">
+    <!-- 地図レイヤー切替ポップオーバー -->
+    <div id="layerMenu" class="hidden pointer-events-auto bg-white/95 backdrop-blur-md border border-slate-200 shadow-xl rounded-2xl p-2 w-48 flex flex-col gap-1">
+      <div class="px-2.5 py-1 text-[10px] font-bold text-slate-400 uppercase tracking-wider">地図スタイル</div>
+      <button type="button" data-layer="pale" class="layer-option-btn w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between bg-slate-900 text-white cursor-pointer">
+        <span>淡色地図 (国土地理院)</span>
+        <span class="layer-check text-[11px]">✓</span>
+      </button>
+      <button type="button" data-layer="std" class="layer-option-btn w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between text-slate-700 hover:bg-slate-100 cursor-pointer">
+        <span>標準地図 (国土地理院)</span>
+        <span class="layer-check text-[11px] hidden">✓</span>
+      </button>
+      <button type="button" data-layer="photo" class="layer-option-btn w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between text-slate-700 hover:bg-slate-100 cursor-pointer">
+        <span>航空写真 (国土地理院)</span>
+        <span class="layer-check text-[11px] hidden">✓</span>
+      </button>
+      <button type="button" data-layer="osm" class="layer-option-btn w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between text-slate-700 hover:bg-slate-100 cursor-pointer">
+        <span>OpenStreetMap</span>
+        <span class="layer-check text-[11px] hidden">✓</span>
+      </button>
+    </div>
+
+    <!-- 地図レイヤー切替ボタン -->
+    <button id="layerToggleBtn" type="button" title="地図スタイル切替" class="pointer-events-auto w-12 h-12 rounded-2xl bg-white hover:bg-slate-50 active:scale-95 text-slate-700 shadow-lg border border-slate-200 flex items-center justify-center transition cursor-pointer">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+        <polyline points="2 17 12 22 22 17"></polyline>
+        <polyline points="2 12 12 17 22 12"></polyline>
+      </svg>
+    </button>
+
+    <!-- 現在地取得ボタン -->
+    <button id="locateBtn" type="button" title="現在地へ移動" class="pointer-events-auto w-12 h-12 rounded-2xl bg-white hover:bg-slate-50 active:scale-95 text-slate-700 shadow-lg border border-slate-200 flex items-center justify-center transition cursor-pointer">
+      <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="3 11 22 2 13 21 11 13 3 11"></polygon>
+      </svg>
+    </button>
+
+    <!-- メインFAB：撮影・AI判定ボタン -->
+    <button id="openCaptureBtn" type="button" class="pointer-events-auto h-14 px-5 rounded-2xl bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-700 hover:to-orange-600 active:scale-95 text-white font-bold shadow-xl shadow-red-500/30 flex items-center gap-2.5 transition cursor-pointer">
+      <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+        <circle cx="12" cy="13" r="4"></circle>
+      </svg>
+      <span class="text-sm">撮影・AI判定</span>
+    </button>
+  </div>
+
+  <!-- =========================================================
+       撮影・AI判定・ピン登録モーダル (z-index: 2000)
+  ========================================================= -->
+  <div id="captureModal" class="hidden fixed inset-0 z-[2000] bg-slate-900/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
+      <!-- ヘッダー -->
+      <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2">
+          <span class="w-2.5 h-2.5 rounded-full bg-red-500"></span>
+          <h2 class="font-bold text-base text-slate-900">目撃情報の撮影・AI判定</h2>
+        </div>
+        <button id="closeCaptureModal" type="button" aria-label="閉じる" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition cursor-pointer">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+
+      <!-- スクロールコンテンツ -->
+      <div class="p-5 overflow-y-auto space-y-4">
+        <!-- カメラ / 写真選択エリア -->
+        <div class="space-y-2">
+          <label for="imageInput" class="block w-full cursor-pointer">
+            <div class="relative w-full h-44 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 transition flex flex-col items-center justify-center overflow-hidden">
+              <img id="previewImage" class="hidden w-full h-full object-cover" alt="プレビュー画像" />
+              <div id="uploadPlaceholder" class="flex flex-col items-center text-center px-4">
+                <div class="w-11 h-11 rounded-2xl bg-red-100 text-red-600 flex items-center justify-center mb-2">
+                  <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                    <circle cx="12" cy="13" r="4"></circle>
+                  </svg>
+                </div>
+                <p class="text-sm font-bold text-slate-700">カメラで撮影 / 写真を選択</p>
+                <p class="text-xs text-slate-500 mt-0.5">選択すると自動でAI判定が始まります</p>
+              </div>
+              <div id="reselectBadge" class="hidden absolute bottom-2 right-2 bg-slate-900/75 text-white text-xs font-medium px-3 py-1.5 rounded-xl backdrop-blur-sm">
+                写真を変更
+              </div>
+            </div>
+          </label>
+          <input id="imageInput" type="file" accept="image/*" capture="environment" class="hidden" />
+
+          <!-- PCテスト用：ワンクリックサンプル画像生成ボタン -->
+          <button id="testSampleImgBtn" type="button" class="w-full py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-bold border border-indigo-200/80 transition flex items-center justify-center gap-1.5 cursor-pointer">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+            サンプル画像でテスト（1クリックAI判定）
+          </button>
+        </div>
+
+        <!-- AI推論ローディング -->
+        <div id="aiLoadingBox" class="hidden bg-slate-50 border border-slate-200 rounded-2xl p-4 flex items-center gap-3">
+          <div class="w-5 h-5 border-2 border-red-500 border-t-transparent rounded-full animate-spin shrink-0"></div>
+          <p class="text-sm font-medium text-slate-700">AIモデルで画像を解析中...</p>
+        </div>
+
+        <!-- AI推論結果エリア -->
+        <div id="aiResultBox" class="hidden space-y-3">
+          <div id="aiVerdictBanner" class="rounded-2xl p-3.5 border flex items-start gap-2.5"></div>
+          <div class="bg-slate-50 rounded-2xl p-3.5 border border-slate-200/80 space-y-2">
+            <div class="flex items-center justify-between text-xs font-semibold text-slate-500">
+              <span>AI判定スコア</span>
+              <span id="aiModeTag" class="px-2 py-0.5 rounded-md bg-slate-200 text-slate-700 text-[10px]">デモ推論モード</span>
+            </div>
+            <div id="predictionBars" class="space-y-2"></div>
+          </div>
+        </div>
+
+        <!-- 位置情報選択 -->
+        <div class="bg-slate-50 rounded-2xl p-3.5 border border-slate-200/80 space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+              <svg class="w-4 h-4 text-red-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path><circle cx="12" cy="10" r="3"></circle></svg>
+              登録する位置情報
+            </span>
+            <span id="coordPreviewText" class="text-[11px] font-mono text-slate-500">26.33440, 127.80560</span>
+          </div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <button id="useGpsBtn" type="button" class="loc-mode-btn px-2 py-2 rounded-xl text-[11px] font-semibold border transition bg-slate-900 text-white border-slate-900 cursor-pointer">
+              現在地 (GPS)
+            </button>
+            <button id="useCenterBtn" type="button" class="loc-mode-btn px-2 py-2 rounded-xl text-[11px] font-semibold border transition bg-white text-slate-700 border-slate-200 hover:bg-slate-100 cursor-pointer">
+              地図の中央
+            </button>
+            <button id="useMapTapBtn" type="button" class="loc-mode-btn px-2 py-2 rounded-xl text-[11px] font-semibold border transition bg-white text-slate-700 border-slate-200 hover:bg-slate-100 cursor-pointer">
+              地図をタップ
+            </button>
+          </div>
+          <p id="manualCoordNotice" class="hidden text-[11px] text-indigo-600 font-medium">
+            ※ 地図上でタップした地点がセットされています
+          </p>
+        </div>
+
+        <!-- メモ入力 -->
+        <div>
+          <label for="memoInput" class="block text-xs font-bold text-slate-700 mb-1.5">メモ（任意）</label>
+          <input id="memoInput" type="text" maxlength="100" placeholder="例：草むらの近く、体長1mくらい、道路を横断中" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-red-500 focus:border-red-500" />
+        </div>
+      </div>
+
+      <!-- フッター登録ボタン -->
+      <div class="px-5 py-4 border-t border-slate-100 bg-slate-50/70 shrink-0">
+        <button id="submitPinBtn" type="button" class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-700 hover:to-orange-600 active:scale-[0.99] text-white font-bold text-sm shadow-lg shadow-red-500/25 transition cursor-pointer">
+          マップに登録
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================================
+       設定モーダル (z-index: 2000)
+  ========================================================= -->
+  <div id="settingsModal" class="hidden fixed inset-0 z-[2000] bg-slate-900/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl shadow-2xl max-h-[92vh] flex flex-col overflow-hidden">
+      <!-- ヘッダー -->
+      <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
+        <h2 class="font-bold text-base text-slate-900">AIモデル・データ設定</h2>
+        <button id="closeSettingsModal" type="button" aria-label="閉じる" class="p-2 rounded-xl text-slate-400 hover:bg-slate-100 hover:text-slate-700 transition cursor-pointer">
+          <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+
+      <!-- コンテンツ -->
+      <div class="p-5 overflow-y-auto space-y-5">
+        <div class="bg-amber-50 border border-amber-200 rounded-2xl p-3.5 text-xs text-amber-900 leading-relaxed">
+          <p class="font-bold mb-1">💡 デモ推論モードについて</p>
+          モデルURLが空欄のときは自動で<strong>デモ推論モード</strong>になります。Teachable Machineの共有URLを入力して保存すると、即座に実AI判定に切り替わります。
+        </div>
+
+        <!-- モデルURL -->
+        <div>
+          <label for="modelUrlInput" class="block text-xs font-bold text-slate-700 mb-1.5">Teachable Machine モデルURL</label>
+          <input id="modelUrlInput" type="url" placeholder="https://teachablemachine.withgoogle.com/models/xxxxx/" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900" />
+          <p class="text-[11px] text-slate-500 mt-1">※ 末尾の「/」は自動補完されます</p>
+        </div>
+
+        <!-- 検知対象クラス名 -->
+        <div>
+          <label for="targetClassInput" class="block text-xs font-bold text-slate-700 mb-1.5">検知対象クラス名</label>
+          <input id="targetClassInput" type="text" placeholder="ハブ" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-slate-900" />
+        </div>
+
+        <!-- しきい値スライダー -->
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <label for="thresholdInput" class="text-xs font-bold text-slate-700">警戒判定のしきい値</label>
+            <span id="thresholdValueLabel" class="text-sm font-bold text-red-600">70%</span>
+          </div>
+          <input id="thresholdInput" type="range" min="30" max="99" value="70" class="w-full accent-red-600 cursor-pointer" />
+          <div class="flex justify-between text-[10px] text-slate-400 mt-0.5">
+            <span>30%（緩め）</span>
+            <span>99%（厳格）</span>
+          </div>
+        </div>
+
+        <!-- データ管理 -->
+        <div class="pt-3 border-t border-slate-100 space-y-2">
+          <p class="text-xs font-bold text-slate-700">データ管理</p>
+          <button id="resetSampleBtn" type="button" class="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer">
+            初期データにリセット（サンプル3件）
+          </button>
+        </div>
+      </div>
+
+      <!-- フッター保存ボタン -->
+      <div class="px-5 py-4 border-t border-slate-100 bg-slate-50/70 shrink-0">
+        <button id="saveSettingsBtn" type="button" class="w-full py-3 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-bold text-sm transition cursor-pointer">
+          設定を保存
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- トースト通知コンテナ (z-index: 3000) -->
+  <div id="toastContainer" class="fixed top-20 left-1/2 -translate-x-1/2 z-[3000] pointer-events-none flex flex-col gap-2 w-[90%] max-w-sm items-center"></div>
+
+  <!-- =========================================================
+       アプリケーションロジック
+  ========================================================= -->
+  <script>
+    (function () {
+      'use strict';
+
+      // 定数・ストレージキー
+      const STORAGE_PINS_KEY = 'habumap_pins_v2';
+      const STORAGE_SETTINGS_KEY = 'habumap_settings_v2';
+      const DEFAULT_CENTER = [26.3344, 127.8056]; // 沖縄本島中部
+      const DEFAULT_ZOOM = 11;
+
+      // 地図タイル定義（すべてAPIキー不要・file://でも動作）
+      const TILE_LAYERS = {
+        pale: {
+          name: '淡色地図 (国土地理院)',
+          url: 'https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png',
+          options: {
+            maxZoom: 18,
+            attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">地理院タイル</a>'
+          }
+        },
+        std: {
+          name: '標準地図 (国土地理院)',
+          url: 'https://cyberjapandata.gsi.go.jp/xyz/std/{z}/{x}/{y}.png',
+          options: {
+            maxZoom: 18,
+            attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">地理院タイル</a>'
+          }
+        },
+        photo: {
+          name: '航空写真 (国土地理院)',
+          url: 'https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg',
+          options: {
+            maxZoom: 18,
+            attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">地理院タイル</a>'
+          }
+        },
+        osm: {
+          name: 'OpenStreetMap',
+          url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+          options: {
+            maxZoom: 19,
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors'
+          }
+        }
+      };
+
+      // アプリ状態
+      let map = null;
+      let currentTileLayer = null;
+      let markersLayer = null;
+      let markerById = new Map();
+      let userLocationMarker = null;
+      let currentFilter = 'all'; // 'all' | '24h' | '3d'
+      let isMapPickMode = false;
+
+      // Teachable Machine モデルキャッシュ
+      let tmModel = null;
+      let loadedModelUrl = '';
+
+      // 設定＆ピンデータ（localStorageが使えない環境でもメモリ上で完結）
+      let settings = {
+        modelUrl: '',
+        targetClass: 'ハブ',
+        threshold: 70
+      };
+      let pins = [];
+
+      // 撮影モーダル用ドラフト状態
+      let draftState = {
+        imageDataUrl: null,
+        detectedClass: 'ハブ',
+        confidence: 100,
+        lat: DEFAULT_CENTER[0],
+        lng: DEFAULT_CENTER[1],
+        locSource: 'gps' // 'gps' | 'center' | 'manual'
+      };
+
+      // 削除確認用（confirm()を使わない2段階タップ）
+      let pendingDeleteId = null;
+
+      // =========================================================
+      // ユーティリティ
+      // =========================================================
+      function showToast(message, type) {
+        const container = document.getElementById('toastContainer');
+        if (!container) return;
+        const colors = {
+          info: 'bg-slate-900/95 text-white',
+          success: 'bg-emerald-600/95 text-white',
+          warning: 'bg-amber-600/95 text-white',
+          error: 'bg-red-600/95 text-white'
+        };
+        const toast = document.createElement('div');
+        toast.className = 'pointer-events-auto px-4 py-2.5 rounded-2xl shadow-xl text-xs font-semibold text-center transition-all duration-300 transform translate-y-2 opacity-0 ' + (colors[type] || colors.info);
+        toast.textContent = message;
+        container.appendChild(toast);
+
+        requestAnimationFrame(() => {
+          toast.classList.remove('translate-y-2', 'opacity-0');
+        });
+
+        setTimeout(() => {
+          toast.classList.add('-translate-y-2', 'opacity-0');
+          setTimeout(() => toast.remove(), 300);
+        }, 3000);
+      }
+
+      function escapeHtml(str) {
+        if (!str) return '';
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function formatRelativeTime(ts) {
+        const diffMin = Math.floor((Date.now() - ts) / 60000);
+        if (diffMin < 1) return 'たった今';
+        if (diffMin < 60) return diffMin + '分前';
+        const diffHour = Math.floor(diffMin / 60);
+        if (diffHour < 24) return diffHour + '時間前';
+        return Math.floor(diffHour / 24) + '日前';
+      }
+
+      function formatDateTime(ts) {
+        const d = new Date(ts);
+        const pad = (n) => String(n).padStart(2, '0');
+        return d.getFullYear() + '/' + pad(d.getMonth() + 1) + '/' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+      }
+
+      function getFreshness(ts) {
+        const hours = (Date.now() - ts) / (1000 * 60 * 60);
+        if (hours <= 24) return 'fresh';
+        if (hours <= 72) return 'recent';
+        return 'old';
+      }
+
+      function normalizeModelUrl(url) {
+        const trimmed = (url || '').trim();
+        if (!trimmed) return '';
+        return trimmed.endsWith('/') ? trimmed : trimmed + '/';
+      }
+
+      // =========================================================
+      // データ永続化（try/catchで安全にフォールバック）
+      // =========================================================
+      function createSamplePins() {
+        const now = Date.now();
+        return [
+          {
+            id: 'sample-1',
+            lat: 26.415,
+            lng: 127.845,
+            timestamp: now - 2 * 60 * 60 * 1000, // 2時間前（赤パルス）
+            className: 'ハブ（サンプル）',
+            confidence: 92,
+            memo: '道路脇の草むらで発見。夜間は特に注意してください。',
+            image: null
+          },
+          {
+            id: 'sample-2',
+            lat: 26.3344,
+            lng: 127.8056,
+            timestamp: now - 48 * 60 * 60 * 1000, // 2日前（オレンジ）
+            className: 'ハブ（サンプル）',
+            confidence: 84,
+            memo: '側溝の近くを移動していました。',
+            image: null
+          },
+          {
+            id: 'sample-3',
+            lat: 26.265,
+            lng: 127.765,
+            timestamp: now - 6 * 24 * 60 * 60 * 1000, // 6日前（グレー）
+            className: 'ハブ（サンプル）',
+            confidence: 78,
+            memo: '農道沿いで目撃（過去ログ）。',
+            image: null
+          }
+        ];
+      }
+
+      function loadData() {
+        try {
+          const savedSettings = localStorage.getItem(STORAGE_SETTINGS_KEY);
+          if (savedSettings) {
+            settings = Object.assign({}, settings, JSON.parse(savedSettings));
+          }
+        } catch (e) {
+          console.warn('設定の読み込みをスキップしました:', e);
+        }
+
+        try {
+          const savedPins = localStorage.getItem(STORAGE_PINS_KEY);
+          if (savedPins) {
+            const parsed = JSON.parse(savedPins);
+            pins = Array.isArray(parsed) ? parsed : createSamplePins();
+          } else {
+            pins = createSamplePins();
+          }
+        } catch (e) {
+          console.warn('ピンデータの読み込みをスキップしました:', e);
+          pins = createSamplePins();
+        }
+      }
+
+      function savePins() {
+        try {
+          localStorage.setItem(STORAGE_PINS_KEY, JSON.stringify(pins));
+        } catch (e) {
+          console.warn('ローカルストレージへの保存に失敗しました:', e);
+        }
+      }
+
+      function saveSettings() {
+        try {
+          localStorage.setItem(STORAGE_SETTINGS_KEY, JSON.stringify(settings));
+        } catch (e) {
+          console.warn('設定の保存に失敗しました:', e);
+        }
+      }
+
+      function deletePin(id) {
+        pins = pins.filter((p) => p.id !== id);
+        savePins();
+        renderPins();
+        showToast('ピンを削除しました', 'info');
+      }
+
+      // =========================================================
+      // 地図初期化・レイヤー切替・マーカー描画
+      // =========================================================
+      function switchMapLayer(layerKey) {
+        const config = TILE_LAYERS[layerKey];
+        if (!config || !map || typeof L === 'undefined') return;
+
+        if (currentTileLayer) {
+          map.removeLayer(currentTileLayer);
+        }
+        currentTileLayer = L.tileLayer(config.url, config.options).addTo(map);
+
+        document.querySelectorAll('.layer-option-btn').forEach((btn) => {
+          const isSelected = btn.dataset.layer === layerKey;
+          const check = btn.querySelector('.layer-check');
+          if (isSelected) {
+            btn.className = 'layer-option-btn w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between bg-slate-900 text-white cursor-pointer';
+            if (check) check.classList.remove('hidden');
+          } else {
+            btn.className = 'layer-option-btn w-full text-left px-3 py-2 rounded-xl text-xs font-semibold transition flex items-center justify-between text-slate-700 hover:bg-slate-100 cursor-pointer';
+            if (check) check.classList.add('hidden');
+          }
+        });
+      }
+
+      function initMap() {
+        if (typeof L === 'undefined') {
+          showToast('地図ライブラリ(Leaflet)の読み込みに失敗しました。通信環境を確認してください。', 'error');
+          return;
+        }
+
+        map = L.map('map', {
+          center: DEFAULT_CENTER,
+          zoom: DEFAULT_ZOOM,
+          zoomControl: false
+        });
+
+        switchMapLayer('pale');
+        markersLayer = L.layerGroup().addTo(map);
+
+        // 地図クリック時の挙動
+        map.on('click', (e) => {
+          const layerMenu = document.getElementById('layerMenu');
+          if (layerMenu) layerMenu.classList.add('hidden');
+
+          if (isMapPickMode) {
+            isMapPickMode = false;
+            document.getElementById('mapPickBanner').classList.add('hidden');
+            document.getElementById('map').style.cursor = '';
+
+            draftState.lat = e.latlng.lat;
+            draftState.lng = e.latlng.lng;
+            draftState.locSource = 'manual';
+            updateCoordPreview();
+            document.getElementById('captureModal').classList.remove('hidden');
+            showToast('タップした位置をセットしました', 'success');
+          }
+        });
+
+        renderPins();
+      }
+
+      function createCustomPinIcon(freshness) {
+        const colorClass =
+          freshness === 'fresh' ? 'habu-pin-fresh' :
+          freshness === 'recent' ? 'habu-pin-recent' : 'habu-pin-old';
+        const pulseHtml = freshness === 'fresh' ? '<div class="habu-pulse"></div>' : '';
+
+        return L.divIcon({
+          className: '',
+          html:
+            '<div class="habu-pin-wrapper">' +
+              pulseHtml +
+              '<div class="habu-pin ' + colorClass + '">' +
+                '<div class="habu-pin-icon">' +
+                  '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">' +
+                    '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>' +
+                    '<line x1="12" y1="9" x2="12" y2="13"></line>' +
+                    '<line x1="12" y1="17" x2="12.01" y2="17"></line>' +
+                  '</svg>' +
+                '</div>' +
+              '</div>' +
+            '</div>',
+          iconSize: [38, 38],
+          iconAnchor: [19, 38],
+          popupAnchor: [0, -38]
+        });
+      }
+
+      function createPopupHtml(pin) {
+        const freshness = getFreshness(pin.timestamp);
+        const badgeStyle =
+          freshness === 'fresh' ? 'bg-red-100 text-red-700' :
+          freshness === 'recent' ? 'bg-orange-100 text-orange-700' :
+          'bg-slate-200 text-slate-600';
+
+        const imgHtml = pin.image
+          ? '<img src="' + pin.image + '" alt="目撃写真" class="w-full h-36 object-cover bg-slate-100" />'
+          : '<div class="w-full h-24 bg-gradient-to-br from-slate-100 to-slate-200 flex flex-col items-center justify-center text-slate-400 text-xs">' +
+              '<svg class="w-6 h-6 mb-1 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>' +
+              '写真なし' +
+            '</div>';
+
+        const memoHtml = pin.memo
+          ? '<p class="text-xs text-slate-700 bg-slate-50 rounded-xl p-2.5 border border-slate-100 leading-relaxed">' + escapeHtml(pin.memo) + '</p>'
+          : '';
+
+        return (
+          '<div class="font-sans">' +
+            imgHtml +
+            '<div class="p-3.5 space-y-2.5">' +
+              '<div class="flex items-start justify-between gap-2">' +
+                '<div>' +
+                  '<span class="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold ' + badgeStyle + ' mb-1">' +
+                    formatRelativeTime(pin.timestamp) +
+                  '</span>' +
+                  '<h3 class="font-bold text-sm text-slate-900 leading-tight">' + escapeHtml(pin.className) + '</h3>' +
+                '</div>' +
+                '<div class="text-right shrink-0">' +
+                  '<span class="text-[10px] text-slate-400 block">確信度</span>' +
+                  '<span class="text-sm font-bold text-red-600">' + pin.confidence + '%</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="text-[11px] text-slate-500 space-y-0.5">' +
+                '<div>🕒 ' + formatDateTime(pin.timestamp) + '</div>' +
+                '<div class="font-mono text-[10px] text-slate-400">📍 ' + pin.lat.toFixed(5) + ', ' + pin.lng.toFixed(5) + '</div>' +
+              '</div>' +
+              memoHtml +
+              '<div class="pt-1 flex justify-end">' +
+                '<button type="button" data-delete-id="' + pin.id + '" class="popup-delete-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-red-600 bg-red-50 hover:bg-red-100 transition cursor-pointer">' +
+                  'このピンを削除' +
+                '</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>'
+        );
+      }
+
+      function renderPins() {
+        if (!markersLayer) return;
+        markersLayer.clearLayers();
+        markerById.clear();
+
+        const now = Date.now();
+        const filtered = pins.filter((pin) => {
+          const hours = (now - pin.timestamp) / (1000 * 60 * 60);
+          if (currentFilter === '24h') return hours <= 24;
+          if (currentFilter === '3d') return hours <= 72;
+          return true;
+        });
+
+        const countBadge = document.getElementById('pinCountBadge');
+        if (countBadge) countBadge.textContent = filtered.length + '件';
+
+        filtered.forEach((pin) => {
+          const freshness = getFreshness(pin.timestamp);
+          const marker = L.marker([pin.lat, pin.lng], {
+            icon: createCustomPinIcon(freshness)
+          });
+
+          marker.bindPopup(createPopupHtml(pin));
+
+          marker.on('popupopen', (e) => {
+            pendingDeleteId = null;
+            const popupEl = e.popup.getElement();
+            if (!popupEl) return;
+            const delBtn = popupEl.querySelector('.popup-delete-btn');
+            if (delBtn) {
+              delBtn.addEventListener('click', () => {
+                if (pendingDeleteId !== pin.id) {
+                  pendingDeleteId = pin.id;
+                  delBtn.textContent = '本当に削除？（再タップ）';
+                  delBtn.classList.remove('bg-red-50', 'text-red-600');
+                  delBtn.classList.add('bg-red-600', 'text-white');
+                } else {
+                  deletePin(pin.id);
+                }
+              });
+            }
+          });
+
+          markersLayer.addLayer(marker);
+          markerById.set(pin.id, marker);
+        });
+      }
+
+      // =========================================================
+      // 現在地取得 (Geolocation API)
+      // =========================================================
+      function getCurrentPosition(onSuccess, onError) {
+        if (!navigator.geolocation) {
+          if (onError) onError('このブラウザは位置情報に対応していません。');
+          return;
+        }
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            if (onSuccess) onSuccess(pos.coords.latitude, pos.coords.longitude);
+          },
+          (err) => {
+            let msg = '位置情報を取得できませんでした。';
+            if (window.location.protocol === 'file:') {
+              msg = 'ローカルファイル(file://)ではGPSが制限される場合があります。「地図の中央」や「地図をタップ」をご利用ください。';
+            } else if (err.code === 1) {
+              msg = '位置情報の利用が拒否されました。ブラウザの設定を確認してください。';
+            } else if (err.code === 3) {
+              msg = '位置情報の取得がタイムアウトしました。';
+            }
+            if (onError) onError(msg);
+          },
+          { enableHighAccuracy: true, timeout: 7000, maximumAge: 30000 }
+        );
+      }
+
+      function moveToUserLocation() {
+        showToast('現在地を取得中...', 'info');
+        getCurrentPosition(
+          (lat, lng) => {
+            if (!map) return;
+            map.flyTo([lat, lng], 15, { duration: 0.8 });
+            if (userLocationMarker) {
+              userLocationMarker.setLatLng([lat, lng]);
+            } else {
+              userLocationMarker = L.circleMarker([lat, lng], {
+                radius: 8,
+                fillColor: '#2563eb',
+                color: '#ffffff',
+                weight: 3,
+                opacity: 1,
+                fillOpacity: 0.9
+              }).addTo(map).bindTooltip('現在地');
+            }
+            showToast('現在地へ移動しました', 'success');
+          },
+          (errMsg) => showToast(errMsg, 'warning')
+        );
+      }
+
+      // =========================================================
+      // AI推論（Teachable Machine / デモモード）
+      // =========================================================
+      async function runDemoPrediction() {
+        await new Promise((r) => setTimeout(r, 500));
+        const targetLabel = settings.targetClass.trim() || 'ハブ';
+        const mainProb = Math.floor(Math.random() * 22) + 74; // 74〜95%
+        const subProb = Math.max(1, Math.floor((100 - mainProb) * 0.7));
+        const otherProb = Math.max(0, 100 - mainProb - subProb);
+        return [
+          { className: targetLabel, probability: mainProb / 100 },
+          { className: '草むら・背景', probability: subProb / 100 },
+          { className: 'その他', probability: otherProb / 100 }
+        ];
+      }
+
+      async function runAiInference(imgElement) {
+        const loadingBox = document.getElementById('aiLoadingBox');
+        const resultBox = document.getElementById('aiResultBox');
+        const aiModeTag = document.getElementById('aiModeTag');
+
+        loadingBox.classList.remove('hidden');
+        resultBox.classList.add('hidden');
+
+        try {
+          let predictions = [];
+          const normalizedUrl = normalizeModelUrl(settings.modelUrl);
+
+          if (!normalizedUrl) {
+            aiModeTag.textContent = 'デモ推論モード';
+            predictions = await runDemoPrediction();
+          } else {
+            if (typeof tmImage === 'undefined') {
+              throw new Error('Teachable Machineライブラリが読み込まれていません。');
+            }
+            aiModeTag.textContent = 'Teachable Machine';
+            if (!tmModel || loadedModelUrl !== normalizedUrl) {
+              tmModel = await tmImage.load(normalizedUrl + 'model.json', normalizedUrl + 'metadata.json');
+              loadedModelUrl = normalizedUrl;
+            }
+            predictions = await tmModel.predict(imgElement);
+          }
+
+          predictions.sort((a, b) => b.probability - a.probability);
+          renderPredictionResults(predictions);
+        } catch (err) {
+          console.error('AI推論エラー:', err);
+          showToast('AIモデルの読み込みに失敗しました。URLを確認してください。', 'error');
+        } finally {
+          loadingBox.classList.add('hidden');
+        }
+      }
+
+      function renderPredictionResults(predictions) {
+        const resultBox = document.getElementById('aiResultBox');
+        const verdictBanner = document.getElementById('aiVerdictBanner');
+        const barsContainer = document.getElementById('predictionBars');
+
+        const targetName = settings.targetClass.trim();
+        let targetPred = predictions[0];
+        if (targetName) {
+          const found = predictions.find((p) => p.className.toLowerCase() === targetName.toLowerCase());
+          if (found) targetPred = found;
+        }
+
+        const confidencePct = Math.round(targetPred.probability * 100);
+        const isDetected = confidencePct >= settings.threshold;
+
+        draftState.detectedClass = targetPred.className;
+        draftState.confidence = confidencePct;
+
+        if (isDetected) {
+          verdictBanner.className = 'rounded-2xl p-3.5 border bg-red-50 border-red-200 text-red-900 flex items-start gap-2.5';
+          verdictBanner.innerHTML =
+            '<span class="text-lg leading-none">⚠️</span>' +
+            '<div>' +
+              '<p class="text-sm font-bold">対象を検知しました！</p>' +
+              '<p class="text-xs mt-0.5 text-red-700">「' + escapeHtml(targetPred.className) + '」の確信度：<strong>' + confidencePct + '%</strong>（しきい値 ' + settings.threshold + '%）</p>' +
+            '</div>';
+        } else {
+          verdictBanner.className = 'rounded-2xl p-3.5 border bg-slate-100 border-slate-200 text-slate-800 flex items-start gap-2.5';
+          verdictBanner.innerHTML =
+            '<span class="text-lg leading-none">ℹ️</span>' +
+            '<div>' +
+              '<p class="text-sm font-bold">対象ではない可能性が高いです</p>' +
+              '<p class="text-xs mt-0.5 text-slate-600">「' + escapeHtml(targetPred.className) + '」は ' + confidencePct + '% です（しきい値 ' + settings.threshold + '% 未満）。</p>' +
+            '</div>';
+        }
+
+        barsContainer.innerHTML = predictions.map((p) => {
+          const pct = Math.round(p.probability * 100);
+          const isTarget = p.className === targetPred.className;
+          const barColor = isTarget ? (isDetected ? 'bg-red-500' : 'bg-amber-500') : 'bg-slate-400';
+          return (
+            '<div>' +
+              '<div class="flex justify-between text-xs mb-1">' +
+                '<span class="' + (isTarget ? 'text-slate-900 font-bold' : 'text-slate-600 font-medium') + '">' + escapeHtml(p.className) + '</span>' +
+                '<span class="font-mono font-semibold text-slate-700">' + pct + '%</span>' +
+              '</div>' +
+              '<div class="w-full h-2 bg-slate-200 rounded-full overflow-hidden">' +
+                '<div class="h-full ' + barColor + ' rounded-full transition-all duration-500" style="width: ' + pct + '%"></div>' +
+              '</div>' +
+            '</div>'
+          );
+        }).join('');
+
+        resultBox.classList.remove('hidden');
+      }
+
+      // 画像を軽量サムネイルにリサイズ
+      function resizeImageToDataUrl(imgElement, maxWidth) {
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(1, (maxWidth || 320) / (imgElement.naturalWidth || 320));
+        canvas.width = Math.round((imgElement.naturalWidth || 320) * scale);
+        canvas.height = Math.round((imgElement.naturalHeight || 240) * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(imgElement, 0, 0, canvas.width, canvas.height);
+        return canvas.toDataURL('image/jpeg', 0.72);
+      }
+
+      // PCテスト用サンプル画像をCanvasで生成
+      function generateSampleTestImage() {
+        const canvas = document.createElement('canvas');
+        canvas.width = 360;
+        canvas.height = 240;
+        const ctx = canvas.getContext('2d');
+
+        // 草むら風の背景グラデーション
+        const grad = ctx.createLinearGradient(0, 0, 360, 240);
+        grad.addColorStop(0, '#1e3a2f');
+        grad.addColorStop(1, '#365314');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 360, 240);
+
+        // 蛇のシルエット風カーブ
+        ctx.strokeStyle = '#d97706';
+        ctx.lineWidth = 14;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(60, 175);
+        ctx.bezierCurveTo(110, 90, 180, 210, 235, 120);
+        ctx.bezierCurveTo(265, 75, 295, 110, 305, 95);
+        ctx.stroke();
+
+        // ラベル
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.7)';
+        ctx.fillRect(12, 12, 185, 30);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 13px sans-serif';
+        ctx.fillText('TEST SAMPLE IMAGE', 24, 32);
+
+        return canvas.toDataURL('image/jpeg', 0.85);
+      }
+
+      // =========================================================
+      // モーダル制御
+      // =========================================================
+      function updateCoordPreview() {
+        const textEl = document.getElementById('coordPreviewText');
+        if (textEl) {
+          textEl.textContent = draftState.lat.toFixed(5) + ', ' + draftState.lng.toFixed(5);
+        }
+
+        const activeCls = 'loc-mode-btn px-2 py-2 rounded-xl text-[11px] font-semibold border transition bg-slate-900 text-white border-slate-900 cursor-pointer';
+        const normalCls = 'loc-mode-btn px-2 py-2 rounded-xl text-[11px] font-semibold border transition bg-white text-slate-700 border-slate-200 hover:bg-slate-100 cursor-pointer';
+
+        document.getElementById('useGpsBtn').className = draftState.locSource === 'gps' ? activeCls : normalCls;
+        document.getElementById('useCenterBtn').className = draftState.locSource === 'center' ? activeCls : normalCls;
+        document.getElementById('useMapTapBtn').className = draftState.locSource === 'manual' ? activeCls : normalCls;
+
+        const manualNotice = document.getElementById('manualCoordNotice');
+        if (draftState.locSource === 'manual') {
+          manualNotice.classList.remove('hidden');
+        } else {
+          manualNotice.classList.add('hidden');
+        }
+      }
+
+      function openCaptureModal() {
+        const center = map ? map.getCenter() : { lat: DEFAULT_CENTER[0], lng: DEFAULT_CENTER[1] };
+        draftState = {
+          imageDataUrl: null,
+          detectedClass: settings.targetClass.trim() || 'ハブ',
+          confidence: 100,
+          lat: center.lat,
+          lng: center.lng,
+          locSource: 'center'
+        };
+
+        document.getElementById('imageInput').value = '';
+        document.getElementById('previewImage').classList.add('hidden');
+        document.getElementById('uploadPlaceholder').classList.remove('hidden');
+        document.getElementById('reselectBadge').classList.add('hidden');
+        document.getElementById('aiLoadingBox').classList.add('hidden');
+        document.getElementById('aiResultBox').classList.add('hidden');
+        document.getElementById('memoInput').value = '';
+
+        updateCoordPreview();
+        document.getElementById('captureModal').classList.remove('hidden');
+      }
+
+      function closeCaptureModal() {
+        document.getElementById('captureModal').classList.add('hidden');
+      }
+
+      function updateModelStatusUI() {
+        const label = document.getElementById('modelStatusLabel');
+        if (!label) return;
+        if (normalizeModelUrl(settings.modelUrl)) {
+          label.textContent = 'Teachable Machine連携中（対象: ' + (settings.targetClass.trim() || '最上位') + ' / ' + settings.threshold + '%）';
+        } else {
+          label.textContent = 'デモ推論モード（設定からモデル変更可）';
+        }
+      }
+
+      function openSettingsModal() {
+        document.getElementById('modelUrlInput').value = settings.modelUrl;
+        document.getElementById('targetClassInput').value = settings.targetClass;
+        document.getElementById('thresholdInput').value = settings.threshold;
+        document.getElementById('thresholdValueLabel').textContent = settings.threshold + '%';
+        document.getElementById('settingsModal').classList.remove('hidden');
+      }
+
+      function closeSettingsModal() {
+        document.getElementById('settingsModal').classList.add('hidden');
+      }
+
+      // =========================================================
+      // イベントリスナー登録
+      // =========================================================
+      function bindEvents() {
+        // フィルターチップ
+        document.querySelectorAll('.filter-chip').forEach((chip) => {
+          chip.addEventListener('click', () => {
+            currentFilter = chip.dataset.filter;
+            document.querySelectorAll('.filter-chip').forEach((c) => {
+              c.classList.remove('bg-slate-900', 'text-white', 'border-slate-900');
+              c.classList.add('bg-white/95', 'text-slate-700', 'border-slate-200');
+            });
+            chip.classList.add('bg-slate-900', 'text-white', 'border-slate-900');
+            chip.classList.remove('bg-white/95', 'text-slate-700', 'border-slate-200');
+            renderPins();
+          });
+        });
+
+        // 地図レイヤー切替
+        const layerMenu = document.getElementById('layerMenu');
+        document.getElementById('layerToggleBtn').addEventListener('click', (e) => {
+          e.stopPropagation();
+          layerMenu.classList.toggle('hidden');
+        });
+        document.querySelectorAll('.layer-option-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            switchMapLayer(btn.dataset.layer);
+            layerMenu.classList.add('hidden');
+            showToast('地図を「' + TILE_LAYERS[btn.dataset.layer].name + '」に切り替えました', 'info');
+          });
+        });
+
+        // 現在地・撮影モーダル・設定モーダル
+        document.getElementById('locateBtn').addEventListener('click', moveToUserLocation);
+        document.getElementById('openCaptureBtn').addEventListener('click', openCaptureModal);
+        document.getElementById('closeCaptureModal').addEventListener('click', closeCaptureModal);
+        document.getElementById('openSettingsBtn').addEventListener('click', openSettingsModal);
+        document.getElementById('closeSettingsModal').addEventListener('click', closeSettingsModal);
+
+        // 写真選択時
+        document.getElementById('imageInput').addEventListener('change', (e) => {
+          const file = e.target.files && e.target.files[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = (ev) => {
+            const imgEl = document.getElementById('previewImage');
+            imgEl.onload = () => {
+              draftState.imageDataUrl = resizeImageToDataUrl(imgEl, 320);
+              runAiInference(imgEl);
+            };
+            imgEl.src = ev.target.result;
+            imgEl.classList.remove('hidden');
+            document.getElementById('uploadPlaceholder').classList.add('hidden');
+            document.getElementById('reselectBadge').classList.remove('hidden');
+          };
+          reader.readAsDataURL(file);
+        });
+
+        // サンプル画像でテストボタン
+        document.getElementById('testSampleImgBtn').addEventListener('click', () => {
+          const sampleDataUrl = generateSampleTestImage();
+          const imgEl = document.getElementById('previewImage');
+          imgEl.onload = () => {
+            draftState.imageDataUrl = sampleDataUrl;
+            runAiInference(imgEl);
+          };
+          imgEl.src = sampleDataUrl;
+          imgEl.classList.remove('hidden');
+          document.getElementById('uploadPlaceholder').classList.add('hidden');
+          document.getElementById('reselectBadge').classList.remove('hidden');
+        });
+
+        // 位置情報選択ボタン（GPS / 地図中央 / 地図タップ）
+        document.getElementById('useGpsBtn').addEventListener('click', () => {
+          draftState.locSource = 'gps';
+          document.getElementById('coordPreviewText').textContent = 'GPS取得中...';
+          updateCoordPreview();
+          getCurrentPosition(
+            (lat, lng) => {
+              draftState.lat = lat;
+              draftState.lng = lng;
+              updateCoordPreview();
+              showToast('現在地(GPS)をセットしました', 'success');
+            },
+            (errMsg) => {
+              showToast(errMsg, 'warning');
+              const c = map ? map.getCenter() : { lat: DEFAULT_CENTER[0], lng: DEFAULT_CENTER[1] };
+              draftState.lat = c.lat;
+              draftState.lng = c.lng;
+              draftState.locSource = 'center';
+              updateCoordPreview();
+            }
+          );
+        });
+
+        document.getElementById('useCenterBtn').addEventListener('click', () => {
+          const c = map ? map.getCenter() : { lat: DEFAULT_CENTER[0], lng: DEFAULT_CENTER[1] };
+          draftState.lat = c.lat;
+          draftState.lng = c.lng;
+          draftState.locSource = 'center';
+          updateCoordPreview();
+          showToast('地図の中央をセットしました', 'info');
+        });
+
+        document.getElementById('useMapTapBtn').addEventListener('click', () => {
+          closeCaptureModal();
+          isMapPickMode = true;
+          document.getElementById('mapPickBanner').classList.remove('hidden');
+          document.getElementById('map').style.cursor = 'crosshair';
+          showToast('地図上の登録したい場所をタップしてください', 'info');
+        });
+
+        document.getElementById('cancelMapPickBtn').addEventListener('click', () => {
+          isMapPickMode = false;
+          document.getElementById('mapPickBanner').classList.add('hidden');
+          document.getElementById('map').style.cursor = '';
+          document.getElementById('captureModal').classList.remove('hidden');
+        });
+
+        // ピン登録確定
+        document.getElementById('submitPinBtn').addEventListener('click', () => {
+          const newPin = {
+            id: 'pin-' + Date.now(),
+            lat: draftState.lat,
+            lng: draftState.lng,
+            timestamp: Date.now(),
+            className: draftState.detectedClass,
+            confidence: draftState.confidence,
+            memo: document.getElementById('memoInput').value.trim(),
+            image: draftState.imageDataUrl
+          };
+
+          pins.unshift(newPin);
+          savePins();
+          renderPins();
+          closeCaptureModal();
+
+          if (map) {
+            map.flyTo([newPin.lat, newPin.lng], Math.max(map.getZoom(), 14), { duration: 0.7 });
+            setTimeout(() => {
+              const m = markerById.get(newPin.id);
+              if (m) m.openPopup();
+            }, 750);
+          }
+          showToast('マップに目撃ピンを登録しました！', 'success');
+        });
+
+        // 設定モーダル内コントロール
+        document.getElementById('thresholdInput').addEventListener('input', (e) => {
+          document.getElementById('thresholdValueLabel').textContent = e.target.value + '%';
+        });
+
+        document.getElementById('saveSettingsBtn').addEventListener('click', () => {
+          settings.modelUrl = document.getElementById('modelUrlInput').value.trim();
+          settings.targetClass = document.getElementById('targetClassInput').value.trim() || 'ハブ';
+          settings.threshold = Number(document.getElementById('thresholdInput').value) || 70;
+
+          if (normalizeModelUrl(settings.modelUrl) !== loadedModelUrl) {
+            tmModel = null;
+            loadedModelUrl = '';
+          }
+
+          saveSettings();
+          updateModelStatusUI();
+          closeSettingsModal();
+          showToast('設定を保存しました', 'success');
+        });
+
+        document.getElementById('resetSampleBtn').addEventListener('click', () => {
+          pins = createSamplePins();
+          savePins();
+          renderPins();
+          closeSettingsModal();
+          if (map) map.flyTo(DEFAULT_CENTER, DEFAULT_ZOOM);
+          showToast('初期データ（サンプル3件）にリセットしました', 'info');
+        });
+      }
+
+      // =========================================================
+      // 初期化
+      // =========================================================
+      window.addEventListener('DOMContentLoaded', () => {
+        loadData();
+        initMap();
+        updateModelStatusUI();
+        bindEvents();
+      });
+    })();
+  </script>
+</body>
+</html>
